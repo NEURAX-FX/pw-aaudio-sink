@@ -1,0 +1,7 @@
+prefix=${pcfiledir}/../..
+includedir=${prefix}/include
+
+Name: libspa
+Description: Simple Plugin API headers
+Version: 1.6.8
+Cflags: -I${includedir}/spa-0.2

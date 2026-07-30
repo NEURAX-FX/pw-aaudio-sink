@@ -1,0 +1,9 @@
+/.lcm/
+/.superpowers/
+/.worktrees/
+/Pulse/
+/docs/superpowers/
+/build/
+/build-*/
+/dist/
+/result

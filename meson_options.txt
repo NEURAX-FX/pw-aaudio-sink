@@ -1,0 +1,10 @@
+option('aaudio_backend',
+	type: 'combo',
+	choices: ['auto', 'native', 'hybris'],
+	value: 'auto',
+	description: 'AAudio API backend')
+
+option('build_tests',
+	type: 'boolean',
+	value: true,
+	description: 'Build test and diagnostic executables')

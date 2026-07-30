@@ -1,0 +1,467 @@
+diff --git a/hybris/common/hooks.c b/hybris/common/hooks.c
+index eed4007..78017a4 100644
+--- a/hybris/common/hooks.c
++++ b/hybris/common/hooks.c
+@@ -104,6 +104,8 @@ static void (*_android_linker_init)(int sdk_version, void* (*get_hooked_symbol)(
+ static void* __hybris_get_hooked_symbol(const char *sym, const char *requester);
+ 
+ void *(*_android_dlopen)(const char* filename, int flag) = NULL;
++int (*_android_cfi_enable)(void) = NULL;
++int (*_android_cfi_add_unchecked)(const void* target) = NULL;
+ char *(*_android_dlerror)() = NULL;
+ void *(*_android_dlsym)(void* handle, const char* symbol) = NULL;
+ void *(*_android_dlvsym)(void* handle, const char* symbol, const char* version) = NULL;
+@@ -2028,6 +2030,22 @@ static int _hybris_hook_versionsort(struct bionic_dirent **a,
+     return strverscmp((*a)->d_name, (*b)->d_name);
+ }
+ 
++typedef int (*bionic_scandir_compare_fn)(const struct bionic_dirent **,
++                                         const struct bionic_dirent **);
++
++struct bionic_scandir_compare_context {
++    bionic_scandir_compare_fn compare;
++};
++
++static int bionic_scandir_compare(const void *a1, const void *b1, void *arg)
++{
++    const struct bionic_dirent **a = (const struct bionic_dirent **)a1;
++    const struct bionic_dirent **b = (const struct bionic_dirent **)b1;
++    struct bionic_scandir_compare_context *context = arg;
++
++    return context->compare(a, b);
++}
++
+ static int _hybris_hook_scandirat(int fd, const char *dir,
+                       struct bionic_dirent ***namelist,
+                       int (*filter) (const struct bionic_dirent *),
+@@ -2072,14 +2090,11 @@ static int _hybris_hook_scandirat(int fd, const char *dir,
+ 
+             result[nItems++] = filter_r;
+         }
+-        int bionic_compare(const void *a1, const void *b1)
+-        {
+-            const struct bionic_dirent **a = (const struct bionic_dirent **)a1;
+-            const struct bionic_dirent **b = (const struct bionic_dirent **)b1;
+-            return compar (a, b);
++        if (nItems && compar != NULL) { // sort
++            struct bionic_scandir_compare_context context = { .compare = compar };
++            qsort_r(result, nItems, sizeof(struct bionic_dirent *),
++                    bionic_scandir_compare, &context);
+         }
+-        if (nItems && compar != NULL) // sort
+-            qsort(result, nItems, sizeof(struct bionic_dirent *), bionic_compare);
+ 
+         *namelist = result;
+     }
+@@ -3663,6 +3678,8 @@ static void __hybris_linker_init()
+     /* Load all necessary symbols we need from the linker */
+     _android_linker_init = dlsym(linker_handle, "android_linker_init");
+     _android_dlopen = dlsym(linker_handle, "android_dlopen");
++    _android_cfi_enable = dlsym(linker_handle, "android_cfi_enable");
++    _android_cfi_add_unchecked = dlsym(linker_handle, "android_cfi_add_unchecked");
+     _android_dlerror = dlsym(linker_handle, "android_dlerror");
+     _android_dlsym = dlsym(linker_handle, "android_dlsym");
+     _android_dlvsym = dlsym(linker_handle, "android_dlvsym");
+@@ -3915,6 +3932,26 @@ void* hybris_dlopen(const char* filename, int flag)
+     return android_dlopen(filename, flag);
+ }
+ 
++int hybris_cfi_enable(void)
++{
++    ENSURE_LINKER_IS_LOADED();
++
++    if (!_android_cfi_enable) {
++        return -ENOSYS;
++    }
++    return _android_cfi_enable();
++}
++
++int hybris_cfi_add_unchecked(const void* target)
++{
++    ENSURE_LINKER_IS_LOADED();
++
++    if (!_android_cfi_add_unchecked) {
++        return -ENOSYS;
++    }
++    return _android_cfi_add_unchecked(target);
++}
++
+ char* hybris_dlerror()
+ {
+     return android_dlerror();
+@@ -4000,4 +4037,3 @@ void* hybris_get_exported_namespace(const char* name)
+ {
+     return android_get_exported_namespace(name);
+ }
+-
+diff --git a/hybris/common/q/dlfcn.cpp b/hybris/common/q/dlfcn.cpp
+index 2341109..4cfd5c8 100644
+--- a/hybris/common/q/dlfcn.cpp
++++ b/hybris/common/q/dlfcn.cpp
+@@ -366,6 +366,19 @@ void* android_dlopen(const char* filename, int flag) {
+   return __loader_dlopen(filename, flag, caller_addr);
+ }
+ 
++int android_cfi_enable() {
++  ScopedPthreadMutexLocker locker(&g_dl_mutex);
++  return get_cfi_shadow()->Enable() ? 0 : -1;
++}
++
++int android_cfi_add_unchecked(const void* target) {
++  ScopedPthreadMutexLocker locker(&g_dl_mutex);
++  if (!get_cfi_shadow()->IsEnabled()) {
++    return -1;
++  }
++  return get_cfi_shadow()->AddUncheckedTarget(target) ? 0 : -1;
++}
++
+ char* android_dlerror() {
+   return __loader_dlerror();
+ }
+diff --git a/hybris/common/q/linker.cpp b/hybris/common/q/linker.cpp
+index dcc8428..357e1a1 100644
+--- a/hybris/common/q/linker.cpp
++++ b/hybris/common/q/linker.cpp
+@@ -199,6 +199,11 @@ static bool file_exists(const char* path) {
+   return S_ISREG(s.st_mode);
+ }
+ 
++static bool find_loaded_library_by_soname(android_namespace_t* ns,
++                                          const char* name,
++                                          bool search_linked_namespaces,
++                                          soinfo** candidate);
++
+ static std::string resolve_soname(const std::string& name) {
+   // We assume that soname equals to basename here
+ 
+@@ -580,6 +585,42 @@ bool soinfo_do_lookup(soinfo* si_from, const char* name, const version_info* vi,
+   return true;
+ }
+ 
++static bool lookup_android_allocator_symbol(soinfo* caller,
++                                            const char* sym_name,
++                                            const version_info* vi,
++                                            soinfo** found_in,
++                                            const ElfW(Sym)** symbol) {
++  if (caller == nullptr || sym_name == nullptr) {
++    return false;
++  }
++
++  const bool is_android_caller = is_android_origin_path(caller->get_realpath());
++  const bool is_allocator_symbol = is_android_allocator_symbol(sym_name);
++  if (!is_android_caller || !is_allocator_symbol) {
++    return false;
++  }
++
++  soinfo* libc_si = nullptr;
++  if (!find_loaded_library_by_soname(g_default_namespace, "libc.so", true, &libc_si) ||
++      libc_si == nullptr) {
++    return false;
++  }
++
++  SymbolName symbol_name(sym_name);
++  const ElfW(Sym)* sym = nullptr;
++  if (!libc_si->find_symbol_by_name(symbol_name, vi, &sym)) {
++    return false;
++  }
++
++  if (sym == nullptr) {
++    return false;
++  }
++
++  *found_in = libc_si;
++  *symbol = sym;
++  return true;
++}
++
+ ProtectedDataGuard::ProtectedDataGuard() {
+   if (ref_count_++ == 0) {
+     protect_data(PROT_READ | PROT_WRITE);
+@@ -2972,27 +3013,33 @@ bool soinfo::relocate(const VersionTracker& version_tracker, ElfRelIteratorT&& r
+     } else {
+       sym_name = get_string(symtab_[sym].st_name);
+       const version_info* vi = nullptr;
++      bool used_android_allocator_route = false;
++
++      if (lookup_version_info(version_tracker, sym, sym_name, &vi)) {
++        used_android_allocator_route =
++            lookup_android_allocator_symbol(this, sym_name, vi, &lsi, &s);
++      } else {
++        return false;
++      }
+ 
+-      sym_addr = reinterpret_cast<ElfW(Addr)>(_get_hooked_symbol(sym_name, get_realpath()));
++      if (!used_android_allocator_route) {
++        sym_addr = reinterpret_cast<ElfW(Addr)>(_get_hooked_symbol(sym_name, get_realpath()));
+ 
+-      if (!sym_addr) {
+-        if (!lookup_version_info(version_tracker, sym, sym_name, &vi)) {
+-          return false;
++        if (static_cast<intptr_t>(sym_addr) > 0 && get_cfi_shadow()->IsEnabled()) {
++          get_cfi_shadow()->AddUncheckedTarget(reinterpret_cast<void*>(sym_addr));
+         }
++      }
+ 
++      if (!sym_addr && s == nullptr) {
+         if (!soinfo_do_lookup(this, sym_name, vi, &lsi, global_group, local_group, &s)) {
+           return false;
+         }
+       }
+ #ifdef WANT_ARM_TRACING
+-      else if (_wrapping_enabled)
++      else if (!used_android_allocator_route && sym_addr && _wrapping_enabled)
+       {
+         // this will be slower.
+-        if (!lookup_version_info(version_tracker, sym, sym_name, &vi)) {
+-          return false;
+-        }
+-
+-        if (!soinfo_do_lookup(this, sym_name, vi, &lsi, global_group, local_group, &s)) {
++        if (s == nullptr && !soinfo_do_lookup(this, sym_name, vi, &lsi, global_group, local_group, &s)) {
+           return false;
+         }
+ 
+diff --git a/hybris/common/q/linker_cfi.cpp b/hybris/common/q/linker_cfi.cpp
+index 08624f4..f7c0087 100644
+--- a/hybris/common/q/linker_cfi.cpp
++++ b/hybris/common/q/linker_cfi.cpp
+@@ -242,6 +242,9 @@ bool CFIShadowWriter::MaybeInit(soinfo* new_si, soinfo* solist) {
+     if (!AddLibrary(si))
+       return false;
+   }
++  for (uintptr_t target : unchecked_targets) {
++    AddUnchecked(target, target + 1);
++  }
+   FixupVmaName();
+   return true;
+ }
+@@ -278,6 +281,29 @@ bool CFIShadowWriter::InitialLinkDone(soinfo* solist) {
+   return MaybeInit(nullptr, solist);
+ }
+ 
++bool CFIShadowWriter::Enable() {
++  if (initial_link_done) {
++    return true;
++  }
++  return InitialLinkDone(nullptr);
++}
++
++bool CFIShadowWriter::AddUncheckedTarget(const void* target) {
++  if (target == nullptr || !initial_link_done) {
++    return false;
++  }
++  uintptr_t address = reinterpret_cast<uintptr_t>(target);
++  if (std::find(unchecked_targets.begin(), unchecked_targets.end(), address) ==
++      unchecked_targets.end()) {
++    unchecked_targets.push_back(address);
++  }
++  if (shadow_start != nullptr && *shadow_start != 0) {
++    AddUnchecked(address, address + 1);
++    FixupVmaName();
++  }
++  return true;
++}
++
+ // Find __cfi_check in the caller and let it handle the problem. Since caller_pc is likely not a
+ // valid CFI target, we can not use CFI shadow for lookup. This does not need to be fast, do the
+ // regular symbol lookup.
+diff --git a/hybris/common/q/linker_cfi.h b/hybris/common/q/linker_cfi.h
+index 733fdff..be88298 100644
+--- a/hybris/common/q/linker_cfi.h
++++ b/hybris/common/q/linker_cfi.h
+@@ -34,6 +34,7 @@
+ #include "linker_debug.h"
+ 
+ #include <algorithm>
++#include <vector>
+ 
+ #include "private/CFIShadow.h"
+ 
+@@ -84,6 +85,7 @@ class CFIShadowWriter : private CFIShadow {
+   uintptr_t *shadow_start;
+ 
+   bool initial_link_done;
++  std::vector<uintptr_t> unchecked_targets;
+ 
+  public:
+   // Update shadow after loading a DSO.
+@@ -99,6 +101,13 @@ class CFIShadowWriter : private CFIShadow {
+   // This is called as soon as the initial set of libraries is linked.
+   bool InitialLinkDone(soinfo *solist);
+ 
++  // Enable embedded CFI explicitly for clients that need it.
++  bool Enable();
++  bool IsEnabled() const { return initial_link_done; }
++
++  // Allow callbacks into a host-libc code granule that is outside Android's solist.
++  bool AddUncheckedTarget(const void* target);
++
+   // Handle failure to locate __cfi_check for a target address.
+   static void CfiFail(uint64_t CallSiteTypeId, void* Ptr, void* DiagData, void *caller_pc);
+ };
+diff --git a/hybris/common/q/linker_utils.cpp b/hybris/common/q/linker_utils.cpp
+index 1b52b0e..0d4b0bd 100644
+--- a/hybris/common/q/linker_utils.cpp
++++ b/hybris/common/q/linker_utils.cpp
+@@ -423,3 +423,56 @@ static bool endsWith(const std::string& s, const char* suffix, bool case_sensiti
+ bool endsWith(const std::string& s, const char* suffix) {
+   return endsWith(s, suffix, true);
+ }
++
++bool is_android_origin_path(const char* path) {
++  if (path == nullptr || path[0] == '\0') {
++    return false;
++  }
++
++  static const char* const kAndroidPrefixes[] = {
++      "/system/",
++      "/vendor/",
++      "/system_ext/",
++      "/odm/",
++      "/product/",
++      "/apex/",
++      "/data/asan/system/",
++      "/data/asan/vendor/",
++      "/data/asan/odm/",
++  };
++
++  std::string path_str(path);
++  for (const char* prefix : kAndroidPrefixes) {
++    if (startsWith(path_str, prefix)) {
++      return true;
++    }
++  }
++
++  return false;
++}
++
++bool is_android_allocator_symbol(const char* name) {
++  if (name == nullptr || name[0] == '\0') {
++    return false;
++  }
++
++  static const char* const kAllocatorSymbols[] = {
++      "malloc",
++      "calloc",
++      "realloc",
++      "free",
++      "memalign",
++      "posix_memalign",
++      "aligned_alloc",
++      "strdup",
++      "strndup",
++  };
++
++  for (const char* symbol : kAllocatorSymbols) {
++    if (strcmp(name, symbol) == 0) {
++      return true;
++    }
++  }
++
++  return false;
++}
+diff --git a/hybris/common/q/linker_utils.h b/hybris/common/q/linker_utils.h
+index 138eb94..7c7e07b 100644
+--- a/hybris/common/q/linker_utils.h
++++ b/hybris/common/q/linker_utils.h
+@@ -67,3 +67,6 @@ std::string stringPrintf(const char* fmt, ...);
+ bool startsWith(const std::string& s, const char* prefix);
+ bool endsWith(const std::string& s, const char* suffix);
+ bool readFileToString(const std::string& path, std::string* content, bool follow_symlinks = false);
++
++bool is_android_origin_path(const char* path);
++bool is_android_allocator_symbol(const char* name);
+diff --git a/hybris/common/q/linker_utils_test.cpp b/hybris/common/q/linker_utils_test.cpp
+index 44907da..16e0c55 100644
+--- a/hybris/common/q/linker_utils_test.cpp
++++ b/hybris/common/q/linker_utils_test.cpp
+@@ -124,3 +124,30 @@ TEST(linker_utils, safe_add) {
+   ASSERT_TRUE(safe_add(&val, 2000, 42U));
+   ASSERT_EQ(2042, val);
+ }
++
++TEST(linker_utils, is_android_origin_path) {
++  ASSERT_TRUE(is_android_origin_path("/vendor/lib64/egl/mt6989/libGLES_mali.so"));
++  ASSERT_TRUE(is_android_origin_path("/system/lib64/libvulkan.so"));
++  ASSERT_TRUE(is_android_origin_path("/apex/com.android.runtime/lib64/bionic/libc.so"));
++  ASSERT_TRUE(is_android_origin_path("/data/asan/vendor/lib64/libfoo.so"));
++  ASSERT_FALSE(is_android_origin_path("/usr/lib64/libc.so.6"));
++  ASSERT_FALSE(is_android_origin_path("/home/user/libfoo.so"));
++  ASSERT_FALSE(is_android_origin_path(nullptr));
++  ASSERT_FALSE(is_android_origin_path(""));
++}
++
++TEST(linker_utils, is_android_allocator_symbol) {
++  ASSERT_TRUE(is_android_allocator_symbol("malloc"));
++  ASSERT_TRUE(is_android_allocator_symbol("calloc"));
++  ASSERT_TRUE(is_android_allocator_symbol("realloc"));
++  ASSERT_TRUE(is_android_allocator_symbol("free"));
++  ASSERT_TRUE(is_android_allocator_symbol("memalign"));
++  ASSERT_TRUE(is_android_allocator_symbol("posix_memalign"));
++  ASSERT_TRUE(is_android_allocator_symbol("aligned_alloc"));
++  ASSERT_TRUE(is_android_allocator_symbol("strdup"));
++  ASSERT_TRUE(is_android_allocator_symbol("strndup"));
++  ASSERT_FALSE(is_android_allocator_symbol("strlen"));
++  ASSERT_FALSE(is_android_allocator_symbol("memcpy"));
++  ASSERT_FALSE(is_android_allocator_symbol(nullptr));
++  ASSERT_FALSE(is_android_allocator_symbol(""));
++}
+diff --git a/hybris/include/hybris/common/dlfcn.h b/hybris/include/hybris/common/dlfcn.h
+index 7d0491f..2f49a6b 100644
+--- a/hybris/include/hybris/common/dlfcn.h
++++ b/hybris/include/hybris/common/dlfcn.h
+@@ -23,6 +23,8 @@ extern "C" {
+ #endif
+ 
+ void *hybris_dlopen(const char *filename, int flag);
++int   hybris_cfi_enable(void);
++int   hybris_cfi_add_unchecked(const void *target);
+ void *hybris_dlsym(void *handle, const char *symbol);
+ int   hybris_dlclose(void *handle);
+ char *hybris_dlerror(void);
+diff --git a/hybris/tests/test_dlopen.c b/hybris/tests/test_dlopen.c
+index 4f5c5ae..c28e070 100644
+--- a/hybris/tests/test_dlopen.c
++++ b/hybris/tests/test_dlopen.c
+@@ -15,22 +15,37 @@
+  *
+  */
+ #include <hybris/common/binding.h>
++#include <hybris/common/dlfcn.h>
+ #include <dlfcn.h>
+ #include <EGL/egl.h>
+ #include <stdio.h>
+ #include <stddef.h>
++#include <stdbool.h>
++#include <string.h>
++#include <assert.h>
+ 
+ 
+ int main(int argc, char **argv) {
+ 
+-    int i = 0;
+-    char *libname = "libc.so";
++    bool enable_cfi = false;
++    const char *libname = "libc.so";
+ 
+-    if (argc > 1) {
++    if (argc == 2) {
+         libname = argv[1];
++    } else if (argc == 3 && strcmp(argv[1], "--enable-cfi") == 0) {
++        enable_cfi = true;
++        libname = argv[2];
++    } else if (argc > 3) {
++        fprintf(stderr, "usage: %s [--enable-cfi] [library]\n", argv[0]);
++        return 2;
+     }
+ 
+-    void *handler = android_dlopen(libname, RTLD_LAZY);
++    if (enable_cfi) {
++        assert(hybris_cfi_enable() == 0);
++        assert(hybris_cfi_enable() == 0);
++    }
++
++    void *handler = hybris_dlopen(libname, RTLD_LAZY);
+     printf("android %s is %p\n", libname,handler);
+     return 0;
+ }
