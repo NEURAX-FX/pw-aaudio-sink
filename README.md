@@ -2,8 +2,7 @@
 
 Standalone PipeWire SPA playback backend for Android/Termux and glibc
 Linux-on-Android environments. It exports
-`api.aaudio.pcm.sink` from `libspa-aaudio.so` and uses Android AAudio as the
-hardware clock.
+`api.aaudio.pcm.sink` from `libspa-aaudio.so` and plays through Android AAudio.
 
 PipeWire's DataLoop owns an absolute monotonic timerfd. Each negotiated graph
 period updates `SPA_IO_Clock` and requests one graph cycle; the AAudio callback
@@ -188,18 +187,19 @@ known to crash; the object remains retained until the PipeWire process exits.
 
 ## Buffering And Timing
 
-- AAudio callback size is device-selected; the tested glibc path reports up to
-  1540 frames at 96 kHz.
+- AAudio callback lengths depend on the device and may vary within one stream.
 - PipeWire graph duration comes from `SPA_IO_Position.clock.target_duration`; the
-  tested graph uses 2048 frames.
+  tested graph uses 1024 frames.
 - PipeWire's DataLoop timerfd advances the graph at the negotiated target
   duration and rate, independently of AAudio callback size and ring fill.
-- Ring target is at least 8192 frames and also covers AAudio capacity/buffer size
-  and four graph durations.
-- Ring capacity also covers two `clock.quantum-limit` blocks, so a complete SPA
-  buffer is never partially consumed because of ring size.
-- Start outputs silence until the ring reaches target. Pause drains the ring,
-  requests AAudio stop, waits for `STOPPED`, and only then closes the stream.
+- Startup outputs silence until the ring holds the largest callback seen so far
+  (at least the reported callback or burst size) plus two graph periods. If
+  rates differ, the sink uses the incoming PCM block size for the margin.
+- Ring allocation is independent of that threshold. It accounts for AAudio
+  buffer sizes and `clock.quantum-limit`, leaving room for a whole SPA block
+  to cross the threshold without a partial write.
+- Pause drains the ring, requests AAudio stop, waits for `STOPPED`, and only
+  then closes the stream.
 
 ## Verification
 
@@ -244,7 +244,7 @@ The smoke test requires:
 - `timer_ready_errors=0`
 - `underruns=0`
 - AAudio xrun count remains zero
-- ring high-water at or above target
+- `ring_start_fill` reaches the nonzero `ring_target` before playback
 - complete ring drain and no drain timeout
 - no PipeWire `client missed`, graph xrun, or client `ERR` growth
 
@@ -254,7 +254,7 @@ The packaged build supports Fedora 44 on aarch64 and the libhybris backend
 only. It compiles this SPA plugin from source, disables all test and diagnostic
 targets, and bundles the required patched `libhybris-common` and Android Q
 linker as a checksum-pinned private runtime. The default installed PipeWire
-profile is 96 kHz stereo F32LE.
+profile is 48 kHz stereo F32LE.
 
 Build the Fedora RPM:
 

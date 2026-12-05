@@ -103,8 +103,9 @@ printf '%s\n' "$stats" | rg -q 'ring_fill=0([, ]|$)'
 printf '%s\n' "$stats" | rg -q 'drain_timeouts=0([, ]|$)'
 printf '%s\n' "$stats" | rg -q 'producer_state=0([, ]|$)'
 ring_target=$(printf '%s\n' "$stats" | rg -o 'ring_target=[0-9]+' | cut -d= -f2)
-ring_high_water=$(printf '%s\n' "$stats" | rg -o 'ring_high_water=[0-9]+' | cut -d= -f2)
-[ "$ring_high_water" -ge "$ring_target" ]
+ring_start_fill=$(printf '%s\n' "$stats" | rg -o 'ring_start_fill=[0-9]+' | cut -d= -f2)
+[ "$ring_target" -gt 0 ]
+[ "$ring_start_fill" -ge "$ring_target" ]
 graph_xruns=$(printf '%s\n' "$run_log" | rg -c \
 	'client missed|graph xrun|xrun state' || true)
 graph_xruns=${graph_xruns:-0}

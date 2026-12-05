@@ -133,15 +133,15 @@ struct impl {
 	atomic_uint last_chunk_size;
 	atomic_uint last_copied_frames;
 	struct aaudio_ring ring;
-	uint32_t ring_target_frames;
+	atomic_uint prefill_quantum_frames;
+	atomic_uint ring_target_frames;
+	atomic_uint ring_start_fill_frames;
+	atomic_uint ring_low_water_frames;
 	sem_t drain_done;
 	bool producer_sync_initialized;
 	atomic_int producer_state;
 	atomic_bool drain_notified;
 	atomic_uint ring_high_water_frames;
-	atomic_uint_fast64_t consumed_frames;
-	atomic_uint_fast64_t produced_frames;
-	atomic_uint_fast64_t callback_nsec;
 	atomic_uint_fast64_t drain_timeouts;
 	uint64_t info_all;
 	struct spa_node_info info;
@@ -188,13 +188,14 @@ static uint64_t frames_to_nsec(uint64_t frames, uint32_t rate)
 	return frames * SPA_NSEC_PER_SEC / rate;
 }
 
-static void atomic_max_u32(atomic_uint *target, uint32_t value)
+static uint32_t atomic_max_u32(atomic_uint *target, uint32_t value)
 {
 	uint32_t current = atomic_load_explicit(target, memory_order_relaxed);
 
 	while (current < value && !atomic_compare_exchange_weak_explicit(target,
 			&current, value, memory_order_relaxed, memory_order_relaxed))
 		;
+	return SPA_MAX(current, value);
 }
 
 static void drain_semaphore(sem_t *sem)
@@ -433,8 +434,9 @@ static aaudio_data_callback_result_t data_callback(AAudioStream *stream,
 {
 	struct impl *this = userdata;
 	int state;
-	uint32_t read_frames = 0;
+	uint32_t read_frames;
 	uint32_t fill;
+	uint32_t peak;
 
 	(void)stream;
 	if (audio_data == NULL || num_frames <= 0)
@@ -446,45 +448,58 @@ static aaudio_data_callback_result_t data_callback(AAudioStream *stream,
 
 	atomic_fetch_add_explicit(&this->callback_depth, 1,
 			memory_order_acq_rel);
-	atomic_store_explicit(&this->callback_nsec, monotonic_nsec(),
-			memory_order_release);
-	atomic_fetch_add_explicit(&this->consumed_frames, num_frames,
-			memory_order_release);
 	atomic_fetch_add_explicit(&this->callback_count, 1,
 			memory_order_relaxed);
-	atomic_max_u32(&this->max_callback_frames, (uint32_t)num_frames);
+	peak = atomic_max_u32(&this->max_callback_frames, (uint32_t)num_frames);
 	state = atomic_load_explicit(&this->producer_state, memory_order_acquire);
 	fill = aaudio_ring_fill_frames(&this->ring);
-	if (state == PRODUCER_PREFILL && fill < this->ring_target_frames) {
-		memset(audio_data, 0, (size_t)num_frames * this->frame_size);
-	} else {
-		if (state == PRODUCER_PREFILL) {
-			int expected = PRODUCER_PREFILL;
+	if (state == PRODUCER_PREFILL) {
+		uint32_t quantum = atomic_load_explicit(&this->prefill_quantum_frames,
+				memory_order_acquire);
+		int32_t period = SPA_MAX(this->frames_per_callback, this->frames_per_burst);
+		uint32_t callback_frames = SPA_MAX(peak, (uint32_t)SPA_MAX(period, 0));
+		uint32_t target = aaudio_ring_prefill_target(callback_frames, quantum,
+				this->ring.capacity_frames, this->quantum_limit);
+		int expected = PRODUCER_PREFILL;
 
-			atomic_compare_exchange_strong_explicit(&this->producer_state,
-					&expected, PRODUCER_RUNNING, memory_order_acq_rel,
-					memory_order_acquire);
-			state = atomic_load_explicit(&this->producer_state,
-					memory_order_acquire);
+		if (fill < target) {
+			memset(audio_data, 0, (size_t)num_frames * this->frame_size);
+			goto done;
 		}
-		read_frames = aaudio_ring_read_frames(&this->ring, audio_data,
-				(uint32_t)num_frames);
-		if (read_frames < (uint32_t)num_frames) {
-			memset(SPA_PTROFF(audio_data,
-					(size_t)read_frames * this->frame_size, void), 0,
-					(size_t)((uint32_t)num_frames - read_frames) *
-					this->frame_size);
-			if (state == PRODUCER_RUNNING)
-				atomic_fetch_add_explicit(&this->underrun_count, 1,
-						memory_order_relaxed);
-		}
-		if (state == PRODUCER_DRAINING) {
-			if (aaudio_ring_fill_frames(&this->ring) == 0 &&
-					!atomic_exchange_explicit(&this->drain_notified, true,
-						memory_order_acq_rel))
-				sem_post(&this->drain_done);
+		if (atomic_compare_exchange_strong_explicit(&this->producer_state,
+				&expected, PRODUCER_RUNNING, memory_order_acq_rel,
+				memory_order_acquire)) {
+			atomic_store_explicit(&this->ring_target_frames, target,
+					memory_order_relaxed);
+			atomic_store_explicit(&this->ring_start_fill_frames, fill,
+					memory_order_relaxed);
+			state = PRODUCER_RUNNING;
+		} else {
+			state = expected;
 		}
 	}
+	if (state == PRODUCER_RUNNING && fill < atomic_load_explicit(
+			&this->ring_low_water_frames, memory_order_relaxed))
+		atomic_store_explicit(&this->ring_low_water_frames, fill,
+				memory_order_relaxed);
+	read_frames = aaudio_ring_read_frames(&this->ring, audio_data,
+			(uint32_t)num_frames);
+	if (read_frames < (uint32_t)num_frames) {
+		memset(SPA_PTROFF(audio_data,
+				(size_t)read_frames * this->frame_size, void), 0,
+				(size_t)((uint32_t)num_frames - read_frames) *
+				this->frame_size);
+		if (state == PRODUCER_RUNNING)
+			atomic_fetch_add_explicit(&this->underrun_count, 1,
+					memory_order_relaxed);
+	}
+	if (state == PRODUCER_DRAINING &&
+			aaudio_ring_fill_frames(&this->ring) == 0 &&
+			!atomic_exchange_explicit(&this->drain_notified, true,
+				memory_order_acq_rel))
+		sem_post(&this->drain_done);
+
+done:
 	atomic_fetch_sub_explicit(&this->callback_depth, 1,
 			memory_order_acq_rel);
 	return AAUDIO_CALLBACK_RESULT_CONTINUE;
@@ -521,7 +536,7 @@ static void log_stream_settings(struct impl *this)
 			"sharing_mode=%s, performance_mode=%s, state=%s, "
 			"format=%d, rate=%d, channels=%d, capacity=%d, "
 			"buffer_size=%d, frames_per_burst=%d, "
-			"frames_per_callback=%d, ring_target=%u, ring_capacity=%u",
+			"frames_per_callback=%d, ring_capacity=%u",
 			this->device_id, this->session_id,
 			aaudio_sharing_mode_name(AAudioStream_getSharingMode(this->stream)),
 			aaudio_performance_mode_name(
@@ -530,16 +545,15 @@ static void log_stream_settings(struct impl *this)
 			this->actual_format, this->actual_rate, this->actual_channels,
 			this->buffer_capacity, this->buffer_size,
 			this->frames_per_burst, this->frames_per_callback,
-			this->ring_target_frames, this->ring.capacity_frames);
+			this->ring.capacity_frames);
 }
 
 static int configure_ring(struct impl *this)
 {
 	uint32_t callback_period;
 	uint32_t graph_period;
-	uint64_t target;
+	uint32_t max_callback;
 	uint64_t capacity;
-	int res;
 
 	callback_period = this->frames_per_callback > 0 ?
 			(uint32_t)this->frames_per_callback :
@@ -550,22 +564,16 @@ static int configure_ring(struct impl *this)
 	graph_period = SPA_MIN(graph_period, this->quantum_limit);
 	this->driver_rate = SPA_FRACTION(1, this->actual_rate);
 	this->driver_duration = graph_period;
-	target = SPA_MAX((uint64_t)SPA_MAX(this->buffer_capacity, 0) * 2u,
-			(uint64_t)SPA_MAX(this->buffer_size, 0) * 4u);
-	target = SPA_MAX(target, (uint64_t)graph_period * 4u);
-	target = SPA_MAX(target, 8192u);
-	capacity = target * 2u;
-	capacity = SPA_MAX(capacity, (uint64_t)this->quantum_limit * 2u);
-	if (target > UINT32_MAX || capacity > UINT32_MAX)
+	max_callback = SPA_MAX(callback_period,
+			(uint32_t)SPA_MAX(SPA_MAX(this->buffer_capacity, this->buffer_size), 0));
+	/* Budget for prefill even at the largest quantum, plus a whole write. */
+	capacity = max_callback + (AAUDIO_RING_PREFILL_QUANTA + 1u) *
+			(uint64_t)this->quantum_limit;
+	if (capacity > UINT32_MAX)
 		return -EOVERFLOW;
 
 	aaudio_ring_clear(&this->ring);
-	res = aaudio_ring_init(&this->ring, this->frame_size,
-			(uint32_t)capacity);
-	if (res < 0)
-		return res;
-	this->ring_target_frames = (uint32_t)target;
-	return 0;
+	return aaudio_ring_init(&this->ring, this->frame_size, (uint32_t)capacity);
 }
 
 static int open_aaudio_stream(struct impl *this)
@@ -692,6 +700,9 @@ done:
 
 static void log_rt_stats(struct impl *this)
 {
+	uint32_t low_water = atomic_load_explicit(&this->ring_low_water_frames,
+			memory_order_relaxed);
+
 	spa_log_info(this->log,
 			"AAudio stats: callbacks=%" PRIuFAST64
 			", timer_cycles=%" PRIuFAST64
@@ -705,7 +716,8 @@ static void log_rt_stats(struct impl *this)
 			", invalid_source=%" PRIuFAST64 ", zero_frames=%" PRIuFAST64
 			", copied_frames=%" PRIuFAST64 ", last_status=%d, "
 			"last_chunk=%u, last_copied=%u, ring_fill=%u, "
-			"ring_target=%u, ring_capacity=%u, ring_high_water=%u, "
+			"ring_target=%u, ring_start_fill=%u, ring_capacity=%u, "
+			"ring_low_water=%u, ring_high_water=%u, "
 			"drain_timeouts=%" PRIuFAST64 ", producer_state=%d",
 			atomic_load_explicit(&this->callback_count, memory_order_relaxed),
 			atomic_load_explicit(&this->timer_cycle_count,
@@ -742,8 +754,10 @@ static void log_rt_stats(struct impl *this)
 				memory_order_relaxed),
 			atomic_load_explicit(&this->last_copied_frames,
 				memory_order_relaxed),
-			aaudio_ring_fill_frames(&this->ring), this->ring_target_frames,
-			this->ring.capacity_frames,
+			aaudio_ring_fill_frames(&this->ring),
+			atomic_load_explicit(&this->ring_target_frames, memory_order_relaxed),
+			atomic_load_explicit(&this->ring_start_fill_frames, memory_order_relaxed),
+			this->ring.capacity_frames, low_water == UINT32_MAX ? 0 : low_water,
 			atomic_load_explicit(&this->ring_high_water_frames,
 				memory_order_relaxed),
 			atomic_load_explicit(&this->drain_timeouts,
@@ -811,9 +825,14 @@ static int start_aaudio_stream(struct impl *this)
 	}
 	drain_semaphore(&this->drain_done);
 	aaudio_ring_reset(&this->ring);
-	atomic_store_explicit(&this->consumed_frames, 0, memory_order_relaxed);
-	atomic_store_explicit(&this->produced_frames, 0, memory_order_relaxed);
-	atomic_store_explicit(&this->callback_nsec, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->prefill_quantum_frames, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->ring_target_frames, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->ring_start_fill_frames, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->ring_low_water_frames, UINT32_MAX,
+			memory_order_relaxed);
+	atomic_store_explicit(&this->ring_high_water_frames, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->underrun_count, 0, memory_order_relaxed);
+	atomic_store_explicit(&this->max_callback_frames, 0, memory_order_relaxed);
 	atomic_store_explicit(&this->timer_cycle_count, 0, memory_order_relaxed);
 	atomic_store_explicit(&this->timer_skipped_cycles, 0,
 			memory_order_relaxed);
@@ -1500,6 +1519,19 @@ static int impl_node_process(void *object)
 	atomic_store_explicit(&this->last_copied_frames, frames,
 			memory_order_relaxed);
 	if (frames > 0) {
+		if (playback_state == PRODUCER_PREFILL) {
+			struct spa_io_position *position = atomic_load_explicit(
+					&this->position, memory_order_acquire);
+			uint32_t quantum = frames;
+
+			/* A rate-converting adapter supplies blocks in sink frames. */
+			if (position != NULL && position->clock.rate.num == 1 &&
+					position->clock.rate.denom == (uint32_t)this->actual_rate &&
+					position->clock.duration <= this->quantum_limit)
+				quantum = SPA_MAX(quantum, (uint32_t)position->clock.duration);
+			atomic_store_explicit(&this->prefill_quantum_frames, quantum,
+					memory_order_release);
+		}
 		written = aaudio_ring_write_frames(&this->ring,
 				SPA_PTROFF(source->data, offset, void), frames);
 		if (written != frames) {
@@ -1508,8 +1540,6 @@ static int impl_node_process(void *object)
 		}
 		atomic_fetch_add_explicit(&this->copied_frames, written,
 				memory_order_relaxed);
-		atomic_fetch_add_explicit(&this->produced_frames, written,
-				memory_order_release);
 		atomic_max_u32(&this->ring_high_water_frames,
 				aaudio_ring_fill_frames(&this->ring));
 	} else {
@@ -1727,9 +1757,10 @@ static int impl_init(const struct spa_handle_factory *factory,
 	atomic_init(&this->producer_state, PRODUCER_IDLE);
 	atomic_init(&this->drain_notified, false);
 	atomic_init(&this->ring_high_water_frames, 0);
-	atomic_init(&this->consumed_frames, 0);
-	atomic_init(&this->produced_frames, 0);
-	atomic_init(&this->callback_nsec, 0);
+	atomic_init(&this->prefill_quantum_frames, 0);
+	atomic_init(&this->ring_target_frames, 0);
+	atomic_init(&this->ring_start_fill_frames, 0);
+	atomic_init(&this->ring_low_water_frames, UINT32_MAX);
 	atomic_init(&this->drain_timeouts, 0);
 	atomic_init(&this->clock, NULL);
 	atomic_init(&this->position, NULL);

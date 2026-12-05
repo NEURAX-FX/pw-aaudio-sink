@@ -17,6 +17,28 @@ struct stress_context {
 	struct aaudio_ring ring;
 };
 
+static void test_prefill_uses_callback_and_graph_block(void)
+{
+	assert(aaudio_ring_prefill_target(8196, 4096, 131072, 32768) == 16388);
+	assert(aaudio_ring_prefill_target(24588, 4096, 131072, 32768) == 32780);
+	assert(aaudio_ring_prefill_target(8196, 1024, 131072, 32768) == 10244);
+}
+
+static void test_prefill_leaves_space_for_whole_block(void)
+{
+	struct aaudio_ring ring;
+	uint8_t block[15] = { 0 };
+	uint32_t target;
+
+	assert(aaudio_ring_init(&ring, 1, 32) == 0);
+	target = aaudio_ring_prefill_target(UINT32_MAX, 15, ring.capacity_frames, 15);
+	assert(aaudio_ring_write_frames(&ring, block, 15) == 15);
+	assert(aaudio_ring_fill_frames(&ring) < target);
+	assert(aaudio_ring_write_frames(&ring, block, 15) == 15);
+	assert(aaudio_ring_fill_frames(&ring) >= target);
+	aaudio_ring_clear(&ring);
+}
+
 static void test_rejects_invalid_sizes(void)
 {
 	struct aaudio_ring ring;
@@ -125,6 +147,8 @@ static void test_threaded_spsc_ordering(void)
 
 int main(void)
 {
+	test_prefill_uses_callback_and_graph_block();
+	test_prefill_leaves_space_for_whole_block();
 	test_rejects_invalid_sizes();
 	test_rounds_capacity_and_preserves_frames();
 	test_bounds_partial_read_and_write();

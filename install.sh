@@ -17,7 +17,7 @@ Usage:
   ./install.sh nix [path-to-default.nix]
   ./install.sh uninstall
 
-Installs or builds the package, activates the stable 96 kHz PipeWire config,
+Installs or builds the package, activates the stable 48 kHz PipeWire config,
 and restarts the user audio services. The uninstall command restores the files
 that existed before the first activation; it does not remove the RPM or Nix
 store object.

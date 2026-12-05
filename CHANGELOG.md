@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Changed
+
+- Size startup prefill from AAudio callback lengths and graph periods instead
+  of AAudio buffer capacity. Log the startup fill and running low-water mark.
+- Default the container profile to 48 kHz with a 1024-frame quantum. This keeps
+  the graph period at about 21 ms while cutting per-second DSP work by four.
+
 ## 0.1.0 - 2026-07-30
 
 ### Added

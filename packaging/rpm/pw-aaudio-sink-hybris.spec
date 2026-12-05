@@ -23,7 +23,7 @@ Requires:       pipewire >= 1.6.8
 Requires:       pipewire-libs >= 1.6.8
 
 %description
-A PipeWire SPA sink that sends 96 kHz stereo floating-point audio to Android's
+A PipeWire SPA sink that sends 48 kHz stereo floating-point audio to Android's
 AAudio API through a private, patched libhybris runtime. This package targets
 Fedora 44 on aarch64 and contains no native-AAudio backend.
 
