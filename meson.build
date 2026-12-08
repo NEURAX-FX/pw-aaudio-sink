@@ -7,6 +7,11 @@ add_project_arguments(cc.get_supported_arguments(
 	['-Wno-pedantic', '-Wno-unused-parameter', '-Wno-sign-compare']),
 	language: 'c')
 spa_dep = dependency('libspa-0.2', required: true)
+if not cc.has_header_symbol('spa/support/loop.h', 'spa_loop_locked',
+		dependencies: spa_dep)
+	error('The libspa-0.2 headers do not provide spa_loop_locked(). ' +
+		'Use compatible PipeWire/SPA development headers (e.g. PipeWire 1.6.8).')
+endif
 dl_dep = cc.find_library('dl', required: true)
 threads_dep = dependency('threads')
 
