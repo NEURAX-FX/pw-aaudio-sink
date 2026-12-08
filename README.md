@@ -11,11 +11,17 @@ only consumes a prefilled SPSC ring and never waits for PipeWire.
 ## Requirements
 
 - Android API 28 or newer
-- PipeWire and SPA development headers (tested with 1.4.9 and 1.6.8)
+- PipeWire runtime and SPA development headers with `spa_loop_locked()`
+  support (e.g. PipeWire 1.6.8)
 - Native build: AAudio headers and `libaaudio.so`
 - glibc build: API 35 AAudio declarations and Linux-on-droid libhybris
 - Clang, Meson, and Ninja
 - WirePlumber only when automatic linking is wanted
+
+Stock PipeWire 1.4.9 headers lack `spa_loop_locked()` and cannot build this
+plugin. For either backend, `meson setup` checks the headers selected by
+`libspa-0.2` and stops if the API is missing. If you use a backport, make sure
+the PipeWire runtime supports it too.
 
 ## Build And Install
 
